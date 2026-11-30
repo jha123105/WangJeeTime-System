@@ -20,7 +20,9 @@ class AttendanceController extends Controller
         $search = $request->get('search', '');
         $date   = $request->get('date', '');
 
-        $query = Attendance::with('employee')->orderByDesc('date')->orderByDesc('time_in');
+        $query = Attendance::with('employee')
+            ->orderByDesc('date')
+            ->orderByDesc('time_in');
 
         // Date Range Filtering
         if ($range === 'today') {
@@ -88,9 +90,9 @@ class AttendanceController extends Controller
             ->whereDate('date', $today)
             ->first();
 
-        // 1st Scan / PIN: Record Time In using today's assigned Schedule
+        // 1st Scan / PIN: Record Time In using today's assigned Schedule & Grace Period
         if (!$attendance) {
-            $dayOfWeek = $now->format('l'); // e.g., Monday, Tuesday...
+            $dayOfWeek = $now->format('l');
 
             $schedule = Schedule::where('employee_id', $employee->id)
                 ->whereRaw('LOWER(day_of_week) = ?', [strtolower($dayOfWeek)])
@@ -105,32 +107,44 @@ class AttendanceController extends Controller
                 $shiftStart   = Carbon::parse($today . ' ' . Carbon::parse($schedule->start_time)->format('H:i:s'));
                 $graceCutoff  = $shiftStart->copy()->addMinutes($graceMinutes);
 
-                $status      = $now->gt($graceCutoff) ? 'late' : 'present';
-                $statusLabel = $status === 'late'
-                    ? "Late — Shift: {$shiftStart->format('h:i A')}, Grace: {$graceMinutes}m"
-                    : "On Time — Shift: {$shiftStart->format('h:i A')}";
+                if ($now->gt($graceCutoff)) {
+                    $status      = 'late';
+                    $lateMins    = (int) round($shiftStart->diffInMinutes($now));
+                    $lateDisplay = $this->formatDuration($lateMins);
+                    $statusLabel = "Late ({$lateDisplay}) — Shift: {$shiftStart->format('h:i A')}";
+                } else {
+                    $status      = 'present';
+                    $statusLabel = "On Time — Shift: {$shiftStart->format('h:i A')}";
+                }
             } else {
-                // Allow clock-in on unscheduled/rest days without falsely flagging as late
+                // Allow clock-in on unscheduled/flexible days without falsely flagging as late
                 $status      = 'present';
                 $statusLabel = "On Time — Unscheduled ({$dayOfWeek})";
             }
 
-            Attendance::create([
+            $createPayload = [
                 'employee_id' => $employee->id,
                 'date'        => $today,
                 'time_in'     => $now,
                 'method'      => $method,
                 'status'      => $status,
                 'total_hours' => 0,
-            ]);
+            ];
+
+            if (Schema::hasColumn('attendances', 'undertime_minutes')) {
+                $createPayload['undertime_minutes'] = 0;
+            }
+
+            Attendance::create($createPayload);
 
             return back()->with('success', "Time In recorded for {$employee->full_name} ({$now->format('h:i A')} • {$statusLabel}).");
         }
 
-// 2nd Scan / PIN: Record Time Out & Auto-Calculate Hours + Undertime
+        // 2nd Scan / PIN: Record Time Out & Auto-Calculate Total Hours + Undertime
         if (is_null($attendance->time_out)) {
-            $timeIn     = Carbon::parse($attendance->time_in);
-            $totalHours = round($timeIn->diffInMinutes($now) / 60, 2);
+            $timeIn       = Carbon::parse($attendance->time_in);
+            $workedMins   = max(0, (int) round($timeIn->diffInMinutes($now)));
+            $totalHours   = round($workedMins / 60, 2);
 
             $dayOfWeek = $now->format('l');
             $schedule  = Schedule::where('employee_id', $employee->id)
@@ -141,7 +155,7 @@ class AttendanceController extends Controller
             if ($schedule && !empty($schedule->end_time)) {
                 $shiftEnd = Carbon::parse($today . ' ' . Carbon::parse($schedule->end_time)->format('H:i:s'));
                 if ($now->lt($shiftEnd)) {
-                    $undertimeMinutes = $now->diffInMinutes($shiftEnd);
+                    $undertimeMinutes = (int) round($now->diffInMinutes($shiftEnd));
                 }
             }
 
@@ -156,12 +170,25 @@ class AttendanceController extends Controller
 
             $attendance->update($updatePayload);
 
-            $undertimeNote = $undertimeMinutes > 0 ? " • Undertime: {$undertimeMinutes} mins" : '';
+            $undertimeNote = $undertimeMinutes > 0
+                ? ' • Undertime: ' . $this->formatDuration($undertimeMinutes)
+                : '';
 
             return back()->with('success', "Time Out recorded for {$employee->full_name} ({$now->format('h:i A')} • Total: {$totalHours} hrs{$undertimeNote}).");
         }
 
         // Already completed Time In and Time Out today
         return back()->with('error', "{$employee->full_name} has already timed in and timed out today.");
+    }
+
+    private function formatDuration(int $totalMinutes): string
+    {
+        if ($totalMinutes >= 60) {
+            $hours   = intdiv($totalMinutes, 60);
+            $minutes = $totalMinutes % 60;
+            return $minutes > 0 ? "{$hours}h {$minutes}m" : "{$hours}h";
+        }
+
+        return "{$totalMinutes}m";
     }
 }

@@ -31,13 +31,22 @@ class DashboardController extends Controller
             ->get()
             ->map(function ($log) use ($today) {
                 $schedule = $log->employee?->schedules?->first();
-                $log->minutes_late = null;
+                $log->late_display = null;
 
                 if ($schedule && !empty($schedule->start_time) && $log->time_in) {
                     $shiftStart = Carbon::parse($today . ' ' . Carbon::parse($schedule->start_time)->format('H:i:s'));
                     $timeIn     = Carbon::parse($log->time_in);
+
                     if ($timeIn->gt($shiftStart)) {
-                        $log->minutes_late = $shiftStart->diffInMinutes($timeIn);
+                        $totalMins = (int) round($shiftStart->diffInMinutes($timeIn));
+
+                        if ($totalMins >= 60) {
+                            $hrs  = intdiv($totalMins, 60);
+                            $mins = $totalMins % 60;
+                            $log->late_display = $mins > 0 ? "{$hrs}h {$mins}m late" : "{$hrs}h late";
+                        } else {
+                            $log->late_display = "{$totalMins}m late";
+                        }
                     }
                 }
 

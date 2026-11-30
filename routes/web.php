@@ -1,5 +1,7 @@
 <?php
 
+
+use App\Http\Controllers\EmployeePortalController;
 use App\Http\Controllers\Admin\SettingController;
 use App\Http\Controllers\Admin\ArchiveController;
 use App\Http\Controllers\Admin\AttendanceController;
@@ -56,17 +58,30 @@ Route::middleware(['auth', 'role:admin'])->prefix('admin')->name('admin.')->grou
     Route::post('/archives/{id}/restore', [ArchiveController::class, 'restore'])->name('archives.restore');
     Route::delete('/archives/{id}/force-delete', [ArchiveController::class, 'forceDelete'])->name('archives.force-delete');
 
-    // Module 7: Settings
+    // Settings, Multi-Admin Accounts & Backup/Restore
     Route::get('/settings', [SettingController::class, 'index'])->name('settings');
-    Route::post('/settings/system', [SettingController::class, 'updateSystem'])->name('settings.system');
+    Route::post('/settings/general', [SettingController::class, 'updateGeneral'])->name('settings.general');
     Route::post('/settings/profile', [SettingController::class, 'updateProfile'])->name('settings.profile');
     Route::post('/settings/password', [SettingController::class, 'updatePassword'])->name('settings.password');
+
+    // Multi-Admin Management (Owner-only)
+    Route::post('/settings/admins', [SettingController::class, 'storeAdmin'])->name('settings.admins.store');
+    Route::put('/settings/admins/{id}', [SettingController::class, 'updateAdmin'])->name('settings.admins.update');
+    Route::delete('/settings/admins/{id}', [SettingController::class, 'destroyAdmin'])->name('settings.admins.destroy');
+
+    // Data Management: Backup & Restore
+    Route::post('/settings/backup/create', [SettingController::class, 'createBackup'])->name('settings.backup.create');
+    Route::get('/settings/backup/download/{filename}', [SettingController::class, 'downloadBackup'])->name('settings.backup.download');
+    Route::post('/settings/backup/restore', [SettingController::class, 'restoreBackup'])->name('settings.backup.restore');
+    Route::post('/settings/backup/restore-saved/{filename}', [SettingController::class, 'restoreSavedBackup'])->name('settings.backup.restore-saved');
+    Route::delete('/settings/backup/{filename}', [SettingController::class, 'deleteBackup'])->name('settings.backup.delete');
 });
 
 
-// Employee Portal Routes (RBAC Protected — Survey Q2: Total Hours Worked Week/Month)
+// Employee Portal Routes (RBAC Protected — Role 2: Employee)
 Route::middleware(['auth', 'role:employee'])->prefix('employee')->name('employee.')->group(function () {
     Route::get('/dashboard', [EmployeePortalController::class, 'index'])->name('dashboard');
-    Route::get('/schedule', [EmployeePortalController::class, 'index'])->name('schedule');
-    Route::get('/attendance', [EmployeePortalController::class, 'index'])->name('attendance');
+    Route::get('/schedule', [EmployeePortalController::class, 'schedule'])->name('schedule');
+    Route::get('/attendance', [EmployeePortalController::class, 'attendance'])->name('attendance');
+    Route::post('/password', [EmployeePortalController::class, 'updatePassword'])->name('password.update');
 });

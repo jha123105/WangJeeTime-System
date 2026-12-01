@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\Employee;
 use App\Models\Schedule;
+use App\Services\AttendanceRuleEngine;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -15,6 +16,8 @@ class ScheduleController extends Controller
 {
     public function index(Request $request)
     {
+        AttendanceRuleEngine::syncTodayAutoAbsents();
+
         $search = trim((string) $request->get('search', ''));
 
         $employees = Employee::with('schedules')
@@ -39,12 +42,12 @@ class ScheduleController extends Controller
         $weekDaysMeta = collect($daysOfWeek)->map(function ($day, $idx) use ($weekStart) {
             $date = $weekStart->copy()->addDays($idx);
             return [
-                'name'       => $day,
-                'short'      => substr($day, 0, 3),
-                'date_label' => $date->format('M d'),
-                'is_today'   => $date->isToday(),
-                'is_tomorrow'=> $date->isTomorrow(),
-                'is_sunday'  => $day === 'Sunday',
+                'name'        => $day,
+                'short'       => substr($day, 0, 3),
+                'date_label'  => $date->format('M d'),
+                'is_today'    => $date->isToday(),
+                'is_tomorrow' => $date->isTomorrow(),
+                'is_sunday'   => $day === 'Sunday',
             ];
         })->values()->all();
 
@@ -72,7 +75,7 @@ class ScheduleController extends Controller
         $hasGraceCol = Schema::hasColumn('schedules', 'grace_period_minutes');
 
         // =====================================================================
-        // MODE 1: SINGLE CELL QUICK EDIT (Click any day cell in the grid)
+        // MODE 1: SINGLE CELL QUICK EDIT
         // =====================================================================
         if ($mode === 'single_cell') {
             $validated = $request->validate([
@@ -93,6 +96,8 @@ class ScheduleController extends Controller
                 Schedule::where('employee_id', $employee->id)
                     ->where('day_of_week', $day)
                     ->delete();
+
+                AttendanceRuleEngine::recalculateTodayForEmployee($employee->id);
 
                 return $this->redirectToIndex()
                     ->with('success', "{$employee->full_name} set to Rest Day on {$day}.");
@@ -115,6 +120,8 @@ class ScheduleController extends Controller
                 $attributes
             );
 
+            AttendanceRuleEngine::recalculateTodayForEmployee($employee->id);
+
             $startFmt = Carbon::parse($validated['start_time'])->format('g:i A');
             $endFmt   = Carbon::parse($validated['end_time'])->format('g:i A');
 
@@ -123,7 +130,7 @@ class ScheduleController extends Controller
         }
 
         // =====================================================================
-        // MODE 2: PER-EMPLOYEE FULL WEEK EDITOR (Pre-loaded Mon–Sun shifts)
+        // MODE 2: PER-EMPLOYEE FULL WEEK EDITOR
         // =====================================================================
         if ($mode === 'employee_week') {
             $validated = $request->validate([
@@ -136,7 +143,6 @@ class ScheduleController extends Controller
             $graceMins = (int) ($validated['grace_period_minutes'] ?? 15);
             $daysList  = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
-            // Validate enabled days have end_time > start_time
             foreach ($daysList as $day) {
                 $dayInput = $validated['week'][$day] ?? [];
                 if (!empty($dayInput['active'])) {
@@ -176,12 +182,14 @@ class ScheduleController extends Controller
                 }
             });
 
+            AttendanceRuleEngine::recalculateTodayForEmployee($employee->id);
+
             return $this->redirectToIndex()
                 ->with('success', "Saved full weekly schedule for {$employee->full_name}.");
         }
 
         // =====================================================================
-        // MODE 3: DAILY DISPATCH / BULK ASSIGN (Default)
+        // MODE 3: DAILY DISPATCH / BULK ASSIGN
         // =====================================================================
         $validated = $request->validate([
             'employee_ids'         => ['required', 'array', 'min:1'],
@@ -231,6 +239,11 @@ class ScheduleController extends Controller
             }
         });
 
+        // Recalculate today's attendance for all active employees
+        Employee::pluck('id')->each(
+            fn ($empId) => AttendanceRuleEngine::recalculateTodayForEmployee((int) $empId)
+        );
+
         $empCount = count($validated['employee_ids']);
         $dayLabel = implode(', ', $validated['days']);
 
@@ -252,19 +265,23 @@ class ScheduleController extends Controller
             if ($employeeId) {
                 $emp = Employee::findOrFail($employeeId);
                 Schedule::where('employee_id', $emp->id)->delete();
+                AttendanceRuleEngine::recalculateTodayForEmployee($emp->id);
 
                 return $this->redirectToIndex()
                     ->with('success', "Cleared all scheduled shifts for {$emp->full_name}.");
             }
 
             Schedule::query()->delete();
+            Employee::pluck('id')->each(
+                fn ($empId) => AttendanceRuleEngine::recalculateTodayForEmployee((int) $empId)
+            );
 
             return $this->redirectToIndex()
                 ->with('success', 'All weekly shifts have been cleared for a fresh schedule.');
         }
 
         // =====================================================================
-        // COPY MODE B: COPY ONE DAY'S CREW TO OTHER DAY(S) (Flexible Daily)
+        // COPY MODE B: COPY ONE DAY'S CREW TO OTHER DAY(S)
         // =====================================================================
         if ($copyMode === 'day') {
             $validated = $request->validate([
@@ -304,6 +321,10 @@ class ScheduleController extends Controller
                     }
                 }
             });
+
+            Employee::pluck('id')->each(
+                fn ($empId) => AttendanceRuleEngine::recalculateTodayForEmployee((int) $empId)
+            );
 
             $targetList = implode(', ', $validated['target_days']);
 
@@ -353,6 +374,10 @@ class ScheduleController extends Controller
             }
         });
 
+        foreach ($validated['target_employee_ids'] as $targetId) {
+            AttendanceRuleEngine::recalculateTodayForEmployee((int) $targetId);
+        }
+
         $targetCount = count($validated['target_employee_ids']);
 
         return $this->redirectToIndex()
@@ -361,10 +386,12 @@ class ScheduleController extends Controller
 
     public function destroy(Schedule $schedule)
     {
+        $employeeId   = (int) $schedule->employee_id;
         $employeeName = $schedule->employee?->full_name ?? 'Employee';
         $dayName      = $schedule->day_of_week;
 
         $schedule->delete();
+        AttendanceRuleEngine::recalculateTodayForEmployee($employeeId);
 
         return $this->redirectToIndex()
             ->with('success', "Removed {$dayName} shift for {$employeeName}.");

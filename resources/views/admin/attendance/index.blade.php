@@ -120,8 +120,8 @@
                 </form>
 
                 <div class="mt-5 pt-4 border-t border-gray-100 text-xs text-gray-500 space-y-1.5">
-                    <p><strong class="text-charcoal">1st scan / PIN:</strong> Records Time In (auto-checks grace period).</p>
-                    <p><strong class="text-charcoal">2nd scan / PIN:</strong> Records Time Out & computes total hours.</p>
+                    <p><strong class="text-charcoal">1st scan / PIN:</strong> Records Time In (enforces grace period if scheduled).</p>
+                    <p><strong class="text-charcoal">2nd scan / PIN:</strong> Records Time Out &amp; computes total hours.</p>
                 </div>
             </div>
 
@@ -184,7 +184,10 @@
                     >
                         <option value="">All Statuses</option>
                         <option value="present" {{ $status === 'present' ? 'selected' : '' }}>Present (On Time)</option>
+                        <option value="unscheduled" {{ $status === 'unscheduled' ? 'selected' : '' }}>Unscheduled (Verbal)</option>
                         <option value="late" {{ $status === 'late' ? 'selected' : '' }}>Late</option>
+                        <option value="undertime" {{ $status === 'undertime' ? 'selected' : '' }}>Undertime</option>
+                        <option value="absent" {{ $status === 'absent' ? 'selected' : '' }}>Absent</option>
                     </select>
                 </div>
 
@@ -205,34 +208,47 @@
         <!-- MOBILE VIEW: ATTENDANCE LOG CARDS (No Horizontal Scroll) -->
         <div class="md:hidden divide-y divide-gray-200">
             @forelse($attendances as $log)
+                @php
+                    $st = strtolower((string) $log->status);
+                    $badgeClass = match($st) {
+                        'late', 'absent' => 'bg-alertred/15 text-alertred',
+                        'undertime'      => 'bg-warning/25 text-amber-800',
+                        'unscheduled'    => 'bg-problue/15 text-problue',
+                        default          => 'bg-success/15 text-forest',
+                    };
+                    $badgeLabel = match($st) {
+                        'present'     => 'Present',
+                        'unscheduled' => 'Unscheduled',
+                        default       => ucfirst($st),
+                    };
+                @endphp
                 <div class="p-4 space-y-2.5">
                     <div class="flex items-start justify-between gap-2">
                         <div class="min-w-0">
-                            <p class="font-bold text-sm text-charcoal truncate">{{ $log->employee->full_name }}</p>
-                            <p class="text-xs text-gray-500 truncate">{{ $log->employee->position }}</p>
+                            <p class="font-bold text-sm text-charcoal truncate">{{ $log->employee?->full_name ?? 'Archived Staff' }}</p>
+                            <p class="text-xs text-gray-500 truncate">{{ $log->employee?->position ?? '' }}</p>
                         </div>
-                        <span class="px-2.5 py-1 rounded-full text-[11px] font-semibold uppercase shrink-0
-                            {{ $log->status === 'late' ? 'bg-alertred/15 text-alertred' : 'bg-success/15 text-forest' }}">
-                            {{ $log->status === 'present' ? 'Present' : $log->status }}
+                        <span class="px-2.5 py-1 rounded-full text-[11px] font-semibold uppercase shrink-0 {{ $badgeClass }}">
+                            {{ $badgeLabel }}
                         </span>
                     </div>
 
                     <div class="flex items-center justify-between text-[11px] text-gray-500">
-                        <span>{{ $log->date->format('M d, Y') }}</span>
-                        <span class="uppercase font-semibold text-gray-600">Via {{ $log->method }}</span>
+                        <span>{{ $log->date ? \Carbon\Carbon::parse($log->date)->format('M d, Y') : '—' }}</span>
+                        <span class="uppercase font-semibold text-gray-600">Via {{ $log->method ?? 'qr' }}</span>
                     </div>
 
                     <div class="grid grid-cols-3 gap-2 pt-2 border-t border-gray-100 text-center">
                         <div class="bg-softbg rounded-lg py-1.5 px-1">
                             <span class="block text-[10px] uppercase text-gray-500 font-semibold">Time In</span>
                             <span class="block font-mono text-[11px] font-bold text-charcoal mt-0.5">
-                                {{ $log->time_in ? $log->time_in->format('h:i A') : '—' }}
+                                {{ $log->time_in ? \Carbon\Carbon::parse($log->time_in)->format('h:i A') : '—' }}
                             </span>
                         </div>
                         <div class="bg-softbg rounded-lg py-1.5 px-1">
                             <span class="block text-[10px] uppercase text-gray-500 font-semibold">Time Out</span>
                             <span class="block font-mono text-[11px] font-bold text-charcoal mt-0.5">
-                                {{ $log->time_out ? $log->time_out->format('h:i A') : '—' }}
+                                {{ $log->time_out ? \Carbon\Carbon::parse($log->time_out)->format('h:i A') : '—' }}
                             </span>
                         </div>
                         <div class="bg-softbg rounded-lg py-1.5 px-1">
@@ -266,28 +282,43 @@
                 </thead>
                 <tbody class="divide-y divide-gray-100 text-sm text-charcoal">
                     @forelse($attendances as $log)
+                        @php
+                            $st = strtolower((string) $log->status);
+                            $badgeClass = match($st) {
+                                'late', 'absent' => 'bg-alertred/15 text-alertred',
+                                'undertime'      => 'bg-warning/25 text-amber-800',
+                                'unscheduled'    => 'bg-problue/15 text-problue',
+                                default          => 'bg-success/15 text-forest',
+                            };
+                            $badgeLabel = match($st) {
+                                'present'     => 'Present',
+                                'unscheduled' => 'Unscheduled',
+                                default       => ucfirst($st),
+                            };
+                        @endphp
                         <tr class="hover:bg-softbg/60 transition">
                             <td class="px-5 py-3.5 font-semibold">
-                                {{ $log->employee->full_name }}
-                                <span class="block text-xs font-normal text-gray-500">{{ $log->employee->position }}</span>
+                                {{ $log->employee?->full_name ?? 'Archived Staff' }}
+                                <span class="block text-xs font-normal text-gray-500">{{ $log->employee?->position ?? '' }}</span>
                             </td>
-                            <td class="px-5 py-3.5 whitespace-nowrap">{{ $log->date->format('M d, Y') }}</td>
-                            <td class="px-5 py-3.5 font-mono text-xs whitespace-nowrap">
-                                {{ $log->time_in ? $log->time_in->format('h:i:s A') : '—' }}
+                            <td class="px-5 py-3.5 whitespace-nowrap">
+                                {{ $log->date ? \Carbon\Carbon::parse($log->date)->format('M d, Y') : '—' }}
                             </td>
                             <td class="px-5 py-3.5 font-mono text-xs whitespace-nowrap">
-                                {{ $log->time_out ? $log->time_out->format('h:i:s A') : '—' }}
+                                {{ $log->time_in ? \Carbon\Carbon::parse($log->time_in)->format('h:i:s A') : '—' }}
+                            </td>
+                            <td class="px-5 py-3.5 font-mono text-xs whitespace-nowrap">
+                                {{ $log->time_out ? \Carbon\Carbon::parse($log->time_out)->format('h:i:s A') : '—' }}
                             </td>
                             <td class="px-5 py-3.5 font-mono text-xs whitespace-nowrap">
                                 {{ $log->total_hours > 0 ? number_format($log->total_hours, 2) . ' hrs' : '—' }}
                             </td>
                             <td class="px-5 py-3.5 uppercase text-xs font-semibold text-gray-500">
-                                {{ $log->method }}
+                                {{ $log->method ?? 'qr' }}
                             </td>
                             <td class="px-5 py-3.5">
-                                <span class="px-2.5 py-1 rounded-full text-xs font-semibold uppercase
-                                    {{ $log->status === 'late' ? 'bg-alertred/15 text-alertred' : 'bg-success/15 text-forest' }}">
-                                    {{ $log->status === 'present' ? 'Present' : $log->status }}
+                                <span class="px-2.5 py-1 rounded-full text-xs font-semibold uppercase {{ $badgeClass }}">
+                                    {{ $badgeLabel }}
                                 </span>
                             </td>
                         </tr>

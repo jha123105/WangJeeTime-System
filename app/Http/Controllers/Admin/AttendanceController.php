@@ -6,49 +6,77 @@ use App\Http\Controllers\Controller;
 use App\Models\Attendance;
 use App\Models\Employee;
 use App\Models\Schedule;
-use App\Models\Setting;
+use App\Services\AttendanceRuleEngine;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Schema;
 
 class AttendanceController extends Controller
 {
     public function index(Request $request)
     {
-        $range  = $request->get('range', 'today');
-        $status = $request->get('status', '');
-        $search = $request->get('search', '');
-        $date   = $request->get('date', '');
+        // Trigger Auto-Absent check for scheduled shifts whose end_time has passed
+        AttendanceRuleEngine::syncTodayAutoAbsents();
 
-        $query = Attendance::with('employee')
-            ->orderByDesc('date')
-            ->orderByDesc('time_in');
+        $range  = (string) $request->get('range', 'today');
+        $status = (string) $request->get('status', '');
+        $search = trim((string) $request->get('search', ''));
+        $date   = (string) $request->get('date', '');
 
-        // Date Range Filtering
-        if ($range === 'today') {
-            $query->whereDate('date', Carbon::today());
+        $today   = Carbon::today();
+        $dateCol = Schema::hasColumn('attendances', 'date') ? 'date' : 'time_in';
+
+        $query = Attendance::with(['employee' => function ($q) {
+            $q->withTrashed();
+        }]);
+
+        // Date / Range Filter
+        if ($date !== '') {
+            $range = 'custom';
+            $query->whereDate($dateCol, $date);
+        } elseif ($range === 'today') {
+            $query->where(function ($q) use ($today, $dateCol) {
+                $q->whereDate($dateCol, $today);
+                if ($dateCol !== 'created_at') {
+                    $q->orWhere(function ($sub) use ($today) {
+                        $sub->whereNull('time_in')
+                            ->whereDate('created_at', $today);
+                    });
+                }
+            });
         } elseif ($range === 'week') {
-            $query->whereBetween('date', [Carbon::now()->startOfWeek(), Carbon::now()->endOfWeek()]);
+            $query->whereBetween($dateCol, [
+                Carbon::now()->startOfWeek()->toDateString(),
+                Carbon::now()->endOfWeek()->toDateString(),
+            ]);
         } elseif ($range === 'month') {
-            $query->whereMonth('date', Carbon::now()->month)
-                  ->whereYear('date', Carbon::now()->year);
-        } elseif ($range === 'custom' && $date) {
-            $query->whereDate('date', $date);
+            $query->whereMonth($dateCol, Carbon::now()->month)
+                  ->whereYear($dateCol, Carbon::now()->year);
         }
 
-        // Status Filtering
-        if (in_array($status, ['present', 'late'])) {
+        // Status Filter
+        if ($status !== '' && $status !== 'all') {
             $query->where('status', $status);
         }
 
-        // Employee Name Search
-        if (!empty($search)) {
-            $query->whereHas('employee', function ($q) use ($search) {
-                $q->where('full_name', 'like', "%{$search}%");
+        // Search Filter
+        if ($search !== '') {
+            $term = '%' . mb_strtolower($search) . '%';
+            $query->whereHas('employee', function ($eq) use ($term) {
+                $eq->withTrashed()->where(function ($sub) use ($term) {
+                    $sub->whereRaw('LOWER(full_name) LIKE ?', [$term])
+                        ->orWhereRaw('LOWER(qr_code) LIKE ?', [$term])
+                        ->orWhereRaw('LOWER(pin_code) LIKE ?', [$term])
+                        ->orWhereRaw('LOWER(position) LIKE ?', [$term]);
+                });
             });
         }
 
-        $attendances = $query->paginate(15)->withQueryString();
+        $attendances = $query->orderByDesc('updated_at')
+            ->orderByDesc('id')
+            ->paginate(20)
+            ->withQueryString();
 
         return view('admin.attendance.index', compact(
             'attendances',
@@ -61,134 +89,247 @@ class AttendanceController extends Controller
 
     public function log(Request $request)
     {
-        $request->validate([
-            'method' => 'required|in:qr,pin',
-            'code'   => 'required|string',
-        ]);
+        $rawCode = trim((string) (
+            $request->input('code')
+            ?? $request->input('qr_code')
+            ?? $request->input('pin_code')
+            ?? $request->input('pin')
+            ?? ''
+        ));
 
-        $method = $request->input('method');
-        $code   = trim($request->input('code'));
+        $method = strtolower(trim((string) $request->input('method', '')));
 
-        // Find employee by QR code or 4-digit PIN (supports either 'pin_code' or 'pin' column)
-        if ($method === 'qr') {
-            $employee = Employee::where('qr_code', $code)->first();
+        if ($rawCode === '') {
+            return $this->respond($request, false, 'Please scan a QR code or enter a 4-digit PIN.');
+        }
+
+        if ($method === '') {
+            $method = (ctype_digit($rawCode) && strlen($rawCode) === 4) ? 'pin' : 'qr';
+        }
+
+        $normalizedQr = strtoupper($rawCode);
+
+        // 1. Lookup Active Employee based on QR or 4-Digit PIN (preserving leading zeros)
+        if ($method === 'pin') {
+            $employee = Employee::whereRaw('TRIM(pin_code) = ?', [$rawCode])->first();
         } else {
-            $pinColumn = Schema::hasColumn('employees', 'pin_code') ? 'pin_code' : 'pin';
-            $employee  = Employee::where($pinColumn, $code)->first();
+            $employee = Employee::whereRaw('UPPER(TRIM(qr_code)) = ?', [$normalizedQr])
+                ->orWhereRaw('TRIM(pin_code) = ?', [$rawCode])
+                ->first();
         }
 
+        // 2. Check Archived Employees or Invalid Code (TC-ATT-07)
         if (!$employee) {
-            $label = $method === 'qr' ? 'QR ID' : 'PIN';
-            return back()->with('error', "Invalid {$label}. No matching employee found.");
+            $archivedEmployee = Employee::onlyTrashed()
+                ->where(function ($q) use ($method, $normalizedQr, $rawCode) {
+                    if ($method === 'pin') {
+                        $q->whereRaw('TRIM(pin_code) = ?', [$rawCode]);
+                    } else {
+                        $q->whereRaw('UPPER(TRIM(qr_code)) = ?', [$normalizedQr])
+                          ->orWhereRaw('TRIM(pin_code) = ?', [$rawCode]);
+                    }
+                })
+                ->first();
+
+            if ($archivedEmployee) {
+                return $this->respond(
+                    $request,
+                    false,
+                    "Access denied: {$archivedEmployee->full_name} is archived/inactive."
+                );
+            }
+
+            $label = $method === 'pin' ? "PIN ({$rawCode})" : "QR code ({$rawCode})";
+            return $this->respond($request, false, "Invalid {$label}. Employee not found.");
         }
 
-        $now   = Carbon::now();
-        $today = $now->toDateString();
+        $now             = Carbon::now();
+        $today           = $now->copy()->startOfDay();
+        $dateCol         = Schema::hasColumn('attendances', 'date') ? 'date' : 'time_in';
+        $cooldownSeconds = AttendanceRuleEngine::getSettingInt(['scan_cooldown_seconds', 'cooldown_seconds', 'scan_cooldown'], 60);
+        $defaultGrace    = AttendanceRuleEngine::getSettingInt(['default_grace_period', 'grace_period_minutes', 'grace_period'], 15);
 
-        // Check if employee already has a log for today
-        $attendance = Attendance::where('employee_id', $employee->id)
-            ->whereDate('date', $today)
+        // 3. Find Today's Latest Attendance Record
+        $todayLog = Attendance::where('employee_id', $employee->id)
+            ->where(function ($q) use ($today, $dateCol) {
+                $q->whereDate($dateCol, $today);
+                if ($dateCol !== 'created_at') {
+                    $q->orWhere(function ($sub) use ($today) {
+                        $sub->whereNull('time_in')
+                            ->whereDate('created_at', $today);
+                    });
+                }
+            })
+            ->latest('id')
             ->first();
 
-        // 1st Scan / PIN: Record Time In using today's assigned Schedule & Grace Period
-        if (!$attendance) {
-            $dayOfWeek = $now->format('l');
+        $isAutoAbsentPlaceholder = $todayLog
+            && strtolower((string) $todayLog->status) === 'absent'
+            && is_null($todayLog->time_out)
+            && (is_null($todayLog->time_in) || (float) ($todayLog->total_hours ?? 0) === 0.0);
 
-            $schedule = Schedule::where('employee_id', $employee->id)
-                ->whereRaw('LOWER(day_of_week) = ?', [strtolower($dayOfWeek)])
-                ->first();
+        // 4. Duplicate Scan Cooldown Check (TC-ATT-03)
+        if ($todayLog && !$isAutoAbsentPlaceholder) {
+            $lastAction = !is_null($todayLog->time_out)
+                ? (AttendanceRuleEngine::parseTimestamp($todayLog, 'time_out', $today) ?? $todayLog->updated_at)
+                : (AttendanceRuleEngine::parseTimestamp($todayLog, 'time_in', $today) ?? $todayLog->created_at);
 
-            $defaultGrace = class_exists(Setting::class) && Schema::hasTable('settings')
-                ? (int) Setting::getValue('grace_period_minutes', 15)
-                : 15;
+            if ($lastAction) {
+                $elapsedSeconds = (int) abs($lastAction->diffInSeconds($now, false));
 
-            if ($schedule) {
-                $graceMinutes = (int) ($schedule->grace_period_minutes ?? $schedule->grace_period ?? $defaultGrace);
-                $shiftStart   = Carbon::parse($today . ' ' . Carbon::parse($schedule->start_time)->format('H:i:s'));
-                $graceCutoff  = $shiftStart->copy()->addMinutes($graceMinutes);
-
-                if ($now->gt($graceCutoff)) {
-                    $status      = 'late';
-                    $lateMins    = (int) round($shiftStart->diffInMinutes($now));
-                    $lateDisplay = $this->formatDuration($lateMins);
-                    $statusLabel = "Late ({$lateDisplay}) — Shift: {$shiftStart->format('h:i A')}";
-                } else {
-                    $status      = 'present';
-                    $statusLabel = "On Time — Shift: {$shiftStart->format('h:i A')}";
+                if ($elapsedSeconds < $cooldownSeconds) {
+                    $waitSeconds = max(1, $cooldownSeconds - $elapsedSeconds);
+                    return $this->respond(
+                        $request,
+                        false,
+                        "Duplicate scan blocked for {$employee->full_name}. Please wait {$waitSeconds} second(s) before scanning again."
+                    );
                 }
-            } else {
-                // Allow clock-in on unscheduled/flexible days without falsely flagging as late
-                $status      = 'present';
-                $statusLabel = "On Time — Unscheduled ({$dayOfWeek})";
             }
+        }
 
-            $createPayload = [
+        // 5. Look up Today's Schedule (null if Unscheduled / Verbal agreement)
+        $dayName  = $now->format('l');
+        $schedule = Schedule::where('employee_id', $employee->id)
+            ->whereRaw('LOWER(day_of_week) = ?', [strtolower($dayName)])
+            ->first();
+
+        // =====================================================================
+        // CASE A: TIME IN
+        // =====================================================================
+        if (!$todayLog || $isAutoAbsentPlaceholder) {
+            $eval = AttendanceRuleEngine::evaluateTimeIn($now, $schedule, $defaultGrace);
+
+            $data = [
                 'employee_id' => $employee->id,
-                'date'        => $today,
                 'time_in'     => $now,
-                'method'      => $method,
-                'status'      => $status,
-                'total_hours' => 0,
+                'time_out'    => null,
+                'status'      => $eval['status'],
+            ];
+
+            if (Schema::hasColumn('attendances', 'date')) {
+                $data['date'] = $today->toDateString();
+            }
+            if (Schema::hasColumn('attendances', 'method')) {
+                $data['method'] = $method;
+            } elseif (Schema::hasColumn('attendances', 'scan_method')) {
+                $data['scan_method'] = $method;
+            }
+            if (Schema::hasColumn('attendances', 'late_minutes')) {
+                $data['late_minutes'] = $eval['late_minutes'];
+            }
+            if (Schema::hasColumn('attendances', 'undertime_minutes')) {
+                $data['undertime_minutes'] = 0;
+            }
+            if (Schema::hasColumn('attendances', 'total_hours')) {
+                $data['total_hours'] = 0;
+            }
+
+            if ($isAutoAbsentPlaceholder) {
+                $todayLog->update($data);
+                $attendance = $todayLog->fresh();
+            } else {
+                $attendance = Attendance::create($data);
+            }
+
+            $statusLabel = match (true) {
+                !$eval['is_scheduled']     => 'PRESENT (Unscheduled / Verbal)',
+                $eval['status'] === 'late' => "LATE ({$eval['late_minutes']} min(s) late)",
+                default                    => 'PRESENT (On Time)',
+            };
+
+            return $this->respond(
+                $request,
+                true,
+                "TIME IN recorded for {$employee->full_name} at {$now->format('h:i:s A')} — {$statusLabel}.",
+                $attendance
+            );
+        }
+
+        // =====================================================================
+        // CASE B: TIME OUT
+        // =====================================================================
+        if (is_null($todayLog->time_out)) {
+            $timeIn  = AttendanceRuleEngine::parseTimestamp($todayLog, 'time_in', $today) ?? $now;
+            $outEval = AttendanceRuleEngine::evaluateTimeOut(
+                $timeIn,
+                $now,
+                $schedule,
+                (string) ($todayLog->status ?? 'present')
+            );
+
+            $updates = [
+                'time_out' => $now,
+                'status'   => $outEval['status'],
             ];
 
             if (Schema::hasColumn('attendances', 'undertime_minutes')) {
-                $createPayload['undertime_minutes'] = 0;
+                $updates['undertime_minutes'] = $outEval['undertime_minutes'];
+            }
+            if (Schema::hasColumn('attendances', 'total_hours')) {
+                $updates['total_hours'] = $outEval['total_hours'];
             }
 
-            Attendance::create($createPayload);
+            $todayLog->update($updates);
 
-            return back()->with('success', "Time In recorded for {$employee->full_name} ({$now->format('h:i A')} • {$statusLabel}).");
+            $statusLabel = match (true) {
+                !$outEval['is_scheduled']         => "PRESENT (Unscheduled) • Worked: {$outEval['total_hours']} hrs",
+                $outEval['undertime_minutes'] > 0 => "UNDERTIME ({$outEval['undertime_minutes']} min(s) early) • Worked: {$outEval['total_hours']} hrs",
+                $outEval['status'] === 'late'     => "LATE • Worked: {$outEval['total_hours']} hrs",
+                default                           => "PRESENT • Worked: {$outEval['total_hours']} hrs",
+            };
+
+            return $this->respond(
+                $request,
+                true,
+                "TIME OUT recorded for {$employee->full_name} at {$now->format('h:i:s A')} — {$statusLabel}.",
+                $todayLog->fresh()
+            );
         }
 
-        // 2nd Scan / PIN: Record Time Out & Auto-Calculate Total Hours + Undertime
-        if (is_null($attendance->time_out)) {
-            $timeIn       = Carbon::parse($attendance->time_in);
-            $workedMins   = max(0, (int) round($timeIn->diffInMinutes($now)));
-            $totalHours   = round($workedMins / 60, 2);
+        // =====================================================================
+        // CASE C: ALREADY COMPLETED TODAY'S SHIFT
+        // =====================================================================
+        $inStr  = AttendanceRuleEngine::parseTimestamp($todayLog, 'time_in', $today)?->format('h:i A') ?? '—';
+        $outStr = AttendanceRuleEngine::parseTimestamp($todayLog, 'time_out', $today)?->format('h:i A') ?? '—';
 
-            $dayOfWeek = $now->format('l');
-            $schedule  = Schedule::where('employee_id', $employee->id)
-                ->whereRaw('LOWER(day_of_week) = ?', [strtolower($dayOfWeek)])
-                ->first();
-
-            $undertimeMinutes = 0;
-            if ($schedule && !empty($schedule->end_time)) {
-                $shiftEnd = Carbon::parse($today . ' ' . Carbon::parse($schedule->end_time)->format('H:i:s'));
-                if ($now->lt($shiftEnd)) {
-                    $undertimeMinutes = (int) round($now->diffInMinutes($shiftEnd));
-                }
-            }
-
-            $updatePayload = [
-                'time_out'    => $now,
-                'total_hours' => $totalHours,
-            ];
-
-            if (Schema::hasColumn('attendances', 'undertime_minutes')) {
-                $updatePayload['undertime_minutes'] = $undertimeMinutes;
-            }
-
-            $attendance->update($updatePayload);
-
-            $undertimeNote = $undertimeMinutes > 0
-                ? ' • Undertime: ' . $this->formatDuration($undertimeMinutes)
-                : '';
-
-            return back()->with('success', "Time Out recorded for {$employee->full_name} ({$now->format('h:i A')} • Total: {$totalHours} hrs{$undertimeNote}).");
-        }
-
-        // Already completed Time In and Time Out today
-        return back()->with('error', "{$employee->full_name} has already timed in and timed out today.");
+        return $this->respond(
+            $request,
+            false,
+            "{$employee->full_name} has already completed today's shift (In: {$inStr}, Out: {$outStr})."
+        );
     }
 
-    private function formatDuration(int $totalMinutes): string
+    public function scan(Request $request)
     {
-        if ($totalMinutes >= 60) {
-            $hours   = intdiv($totalMinutes, 60);
-            $minutes = $totalMinutes % 60;
-            return $minutes > 0 ? "{$hours}h {$minutes}m" : "{$hours}h";
+        return $this->log($request);
+    }
+
+    public function pin(Request $request)
+    {
+        return $this->log($request);
+    }
+
+    public function store(Request $request)
+    {
+        return $this->log($request);
+    }
+
+    private function respond(Request $request, bool $success, string $message, $attendance = null)
+    {
+        if ($request->expectsJson() || $request->ajax()) {
+            return response()->json([
+                'success'    => $success,
+                'status'     => $success ? 'success' : 'error',
+                'message'    => $message,
+                'attendance' => $attendance,
+            ], $success ? 200 : 422);
         }
 
-        return "{$totalMinutes}m";
+        $redirectUrl = Route::has('admin.attendance')
+            ? route('admin.attendance')
+            : url('/admin/attendance');
+
+        return redirect($redirectUrl)->with($success ? 'success' : 'error', $message);
     }
 }

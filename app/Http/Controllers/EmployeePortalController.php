@@ -5,279 +5,277 @@ namespace App\Http\Controllers;
 use App\Models\Attendance;
 use App\Models\Employee;
 use App\Models\Schedule;
-use App\Models\Setting;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Fluent;
 
 class EmployeePortalController extends Controller
 {
-    private array $daysOfWeek = [
-        'Monday',
-        'Tuesday',
-        'Wednesday',
-        'Thursday',
-        'Friday',
-        'Saturday',
-        'Sunday',
-    ];
-
     public function index()
     {
-        $user     = Auth::user();
-        $employee = $this->resolveEmployee($user);
+        $employee = $this->currentEmployee();
+        $today    = Carbon::today();
+        $dayName  = $today->format('l');
+        $dateCol  = Schema::hasColumn('attendances', 'date') ? 'date' : 'time_in';
 
-        $weeklyHours     = 0.0;
-        $monthlyHours    = 0.0;
-        $nextShift       = null;
-        $todayAttendance = null;
-        $recentLogs      = collect();
+        // Today's Schedule
+        $todaySchedule = Schedule::where('employee_id', $employee->id)
+            ->whereRaw('LOWER(day_of_week) = ?', [strtolower($dayName)])
+            ->first();
 
-        if ($employee) {
-            $now        = Carbon::now();
-            $today      = $now->toDateString();
-            $weekStart  = $now->copy()->startOfWeek()->toDateString();
-            $weekEnd    = $now->copy()->endOfWeek()->toDateString();
-            $monthStart = $now->copy()->startOfMonth()->toDateString();
-            $monthEnd   = $now->copy()->endOfMonth()->toDateString();
+        // Today's Attendance Log
+        $todayAttendance = Attendance::where('employee_id', $employee->id)
+            ->whereDate($dateCol, $today)
+            ->latest('id')
+            ->first();
 
-            $weeklyHours = round((float) Attendance::where('employee_id', $employee->id)
-                ->whereBetween('date', [$weekStart, $weekEnd])
-                ->sum('total_hours'), 2);
+        // Weekly & Monthly Hours
+        $weekStart  = $today->copy()->startOfWeek();
+        $monthStart = $today->copy()->startOfMonth();
 
-            $monthlyHours = round((float) Attendance::where('employee_id', $employee->id)
-                ->whereBetween('date', [$monthStart, $monthEnd])
-                ->sum('total_hours'), 2);
+        $weeklyLogs = Attendance::where('employee_id', $employee->id)
+            ->whereDate($dateCol, '>=', $weekStart)
+            ->get();
 
-            $todayAttendance = Attendance::where('employee_id', $employee->id)
-                ->whereDate('date', $today)
-                ->first();
+        $monthlyLogs = Attendance::where('employee_id', $employee->id)
+            ->whereDate($dateCol, '>=', $monthStart)
+            ->get();
 
-            $recentLogs = Attendance::where('employee_id', $employee->id)
-                ->orderByDesc('date')
-                ->orderByDesc('time_in')
-                ->limit(3)
-                ->get();
+        $weeklyHours  = $this->calculateTotalHours($weeklyLogs);
+        $monthlyHours = $this->calculateTotalHours($monthlyLogs);
 
-            $nextShift = $this->findNextShift($employee->id, $now);
-        }
+        // Separated Late & Absent Counters (This Month)
+        $lateCount = $monthlyLogs->filter(
+            fn ($log) => strtolower((string) ($log->status ?? '')) === 'late' || ($log->late_minutes ?? 0) > 0
+        )->count();
+
+        $absentCount = $monthlyLogs->filter(
+            fn ($log) => strtolower((string) ($log->status ?? '')) === 'absent'
+        )->count();
+
+        // Recent Attendance History
+        $recentAttendances = Attendance::where('employee_id', $employee->id)
+            ->orderByDesc($dateCol)
+            ->orderByDesc('id')
+            ->take(10)
+            ->get();
+
+        // Weekly Schedules
+        $schedules = Schedule::where('employee_id', $employee->id)->get();
 
         return view('employee.dashboard', compact(
-            'user',
             'employee',
+            'todaySchedule',
+            'todayAttendance',
             'weeklyHours',
             'monthlyHours',
-            'nextShift',
-            'todayAttendance',
-            'recentLogs'
+            'lateCount',
+            'absentCount',
+            'recentAttendances',
+            'schedules'
         ));
     }
 
     public function schedule()
     {
-        $user         = Auth::user();
-        $employee     = $this->resolveEmployee($user);
-        $now          = Carbon::now();
-        $todayName    = $now->format('l');
-        $defaultGrace = $this->getDefaultGrace();
+        $employee          = $this->currentEmployee();
+        $schedules         = Schedule::where('employee_id', $employee->id)->get();
+        $assignedDaysCount = $schedules->count();
+        $daysOfWeek        = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+        $scheduleMap       = $schedules->keyBy(fn ($s) => strtolower($s->day_of_week));
+        $weekStart         = Carbon::now()->startOfWeek();
 
-        $schedulesByDay = collect();
-        $nextShift      = null;
+        // Build Mon–Sun weekly roster
+        $weeklyRoster = collect($daysOfWeek)->map(function ($day, $index) use ($weekStart, $scheduleMap) {
+            $dateObj        = $weekStart->copy()->addDays($index);
+            $slot           = $scheduleMap->get(strtolower($day));
+            $startFormatted = $slot ? Carbon::parse($slot->start_time)->format('h:i A') : null;
+            $endFormatted   = $slot ? Carbon::parse($slot->end_time)->format('h:i A') : null;
+            $rangeFormatted = $slot ? "{$startFormatted} – {$endFormatted}" : 'Rest Day';
+            $graceMins      = $slot ? (int) ($slot->grace_period_minutes ?? 15) : 0;
+            $durationHours  = $slot
+                ? round(Carbon::parse($slot->start_time)->diffInMinutes(Carbon::parse($slot->end_time)) / 60, 1)
+                : 0;
 
-        if ($employee) {
-            $schedulesByDay = Schedule::where('employee_id', $employee->id)
-                ->get()
-                ->keyBy(fn ($s) => strtolower($s->day_of_week));
-
-            $nextShift = $this->findNextShift($employee->id, $now);
-        }
-
-        $weekStart = $now->copy()->startOfWeek();
-        $weeklyRoster = collect($this->daysOfWeek)->map(function ($day, $index) use ($schedulesByDay, $weekStart, $todayName, $defaultGrace) {
-            $dateObj = $weekStart->copy()->addDays($index);
-            $shift   = $schedulesByDay->get(strtolower($day));
-
-            return [
-                'day_name'        => $day,
-                'short_day'       => substr($day, 0, 3),
-                'date_formatted'  => $dateObj->format('M d, Y'),
-                'is_today'        => strtolower($day) === strtolower($todayName),
-                'has_shift'       => (bool) $shift,
-                'start_formatted' => $shift ? Carbon::parse($shift->start_time)->format('h:i A') : null,
-                'end_formatted'   => $shift ? Carbon::parse($shift->end_time)->format('h:i A') : null,
-                'grace_minutes'   => $shift ? (int) ($shift->grace_period_minutes ?? $shift->grace_period ?? $defaultGrace) : null,
-            ];
+            return new Fluent([
+                'day_name'      => $day,
+                'day'           => $day,
+                'short_day'     => substr($day, 0, 3),
+                'date'          => $dateObj->format('M d'),
+                'date_label'    => $dateObj->format('M d, Y'),
+                'is_today'      => $dateObj->isToday(),
+                'has_shift'     => (bool) $slot,
+                'is_assigned'   => (bool) $slot,
+                'is_rest'       => !$slot,
+                'schedule'      => $slot,
+                'start_time'    => $startFormatted,
+                'end_time'      => $endFormatted,
+                'shift_time'    => $rangeFormatted,
+                'time_range'    => $rangeFormatted,
+                'grace_period'  => $slot ? "{$graceMins} mins" : '—',
+                'grace_minutes' => $graceMins,
+                'hours'         => $durationHours,
+                'duration'      => $slot ? number_format($durationHours, 1) . ' hrs' : '—',
+                'status'        => $slot ? 'Scheduled' : 'Rest Day',
+            ]);
         });
 
-        $assignedDaysCount = $weeklyRoster->where('has_shift', true)->count();
+        // Find Next Upcoming Shift (Today through the next 7 days)
+        $nextShift = null;
+        $now       = Carbon::now();
+
+        for ($i = 0; $i < 7; $i++) {
+            $checkDate = $now->copy()->addDays($i);
+            $dayKey    = strtolower($checkDate->format('l'));
+            $slot      = $scheduleMap->get($dayKey);
+
+            if ($slot) {
+                $shiftStart = Carbon::parse($checkDate->toDateString() . ' ' . $slot->start_time);
+                $shiftEnd   = Carbon::parse($checkDate->toDateString() . ' ' . $slot->end_time);
+
+                if ($i === 0 && $now->greaterThan($shiftEnd)) {
+                    continue;
+                }
+
+                $badge = match ($i) {
+                    0       => 'Today',
+                    1       => 'Tomorrow',
+                    default => $checkDate->format('l'),
+                };
+
+                $timeString = $shiftStart->format('h:i A') . ' – ' . $shiftEnd->format('h:i A');
+
+                $nextShift = new Fluent([
+                    'badge'      => $badge,
+                    'day'        => $checkDate->format('l, M d'),
+                    'day_name'   => $checkDate->format('l'),
+                    'date'       => $checkDate->format('M d, Y'),
+                    'time'       => $timeString,
+                    'shift_time' => $timeString,
+                    'start_time' => $shiftStart->format('h:i A'),
+                    'end_time'   => $shiftEnd->format('h:i A'),
+                ]);
+                break;
+            }
+        }
 
         return view('employee.schedule', compact(
-            'user',
             'employee',
+            'schedules',
             'weeklyRoster',
             'assignedDaysCount',
-            'nextShift'
+            'nextShift',
+            'daysOfWeek',
+            'scheduleMap'
         ));
     }
 
     public function attendance(Request $request)
     {
-        $user     = Auth::user();
-        $employee = $this->resolveEmployee($user);
-        $period   = $request->get('period', 'month');
-        $status   = $request->get('status', '');
-
-        $summary = [
-            'total_days'  => 0,
-            'on_time'     => 0,
-            'late'        => 0,
-            'total_hours' => 0.0,
-        ];
-
-        if (!$employee) {
-            $logs = Attendance::whereRaw('1 = 0')->paginate(15);
-            return view('employee.attendance', compact('user', 'employee', 'logs', 'period', 'status', 'summary'));
-        }
+        $employee = $this->currentEmployee();
+        $dateCol  = Schema::hasColumn('attendances', 'date') ? 'date' : 'time_in';
+        $period   = $request->get('period', 'week'); // 'week', 'month', 'all'
+        $status   = $request->get('status', 'all');  // 'all', 'on_time', 'late', 'absent', 'undertime'
 
         $baseQuery = Attendance::where('employee_id', $employee->id);
 
         if ($period === 'week') {
-            $baseQuery->whereBetween('date', [
-                Carbon::now()->startOfWeek()->toDateString(),
-                Carbon::now()->endOfWeek()->toDateString(),
-            ]);
+            $baseQuery->whereDate($dateCol, '>=', Carbon::today()->startOfWeek());
         } elseif ($period === 'month') {
-            $baseQuery->whereBetween('date', [
-                Carbon::now()->startOfMonth()->toDateString(),
-                Carbon::now()->endOfMonth()->toDateString(),
-            ]);
+            $baseQuery->whereDate($dateCol, '>=', Carbon::today()->startOfMonth());
         }
 
-        if (in_array($status, ['present', 'late'], true)) {
-            $baseQuery->where('status', $status);
-        }
+        // Summary counters for the selected period
+        $periodLogs  = (clone $baseQuery)->get();
+        $totalHours  = $this->calculateTotalHours($periodLogs);
+        $presentDays = $periodLogs->filter(fn ($l) => strtolower((string) ($l->status ?? '')) !== 'absent')->count();
+        $lateCount   = $periodLogs->filter(fn ($l) => strtolower((string) ($l->status ?? '')) === 'late' || ($l->late_minutes ?? 0) > 0)->count();
+        $absentCount = $periodLogs->filter(fn ($l) => strtolower((string) ($l->status ?? '')) === 'absent')->count();
+        $onTimeCount = $periodLogs->filter(function ($l) {
+            $st = strtolower((string) ($l->status ?? 'on_time'));
+            return $st !== 'late' && $st !== 'absent' && ($l->late_minutes ?? 0) <= 0;
+        })->count();
 
         $summary = [
-            'total_days'  => (clone $baseQuery)->count(),
-            'on_time'     => (clone $baseQuery)->where('status', 'present')->count(),
-            'late'        => (clone $baseQuery)->where('status', 'late')->count(),
-            'total_hours' => round((float) (clone $baseQuery)->sum('total_hours'), 2),
+            'total_days'  => $presentDays,
+            'on_time'     => $onTimeCount,
+            'late'        => $lateCount,
+            'absent'      => $absentCount,
+            'total_hours' => number_format($totalHours, 1),
         ];
 
-        $logs = (clone $baseQuery)
-            ->orderByDesc('date')
-            ->orderByDesc('time_in')
+        // Apply status filter
+        if ($status !== 'all') {
+            $baseQuery->whereRaw('LOWER(status) = ?', [strtolower($status)]);
+        }
+
+        $attendances = $baseQuery
+            ->orderByDesc($dateCol)
+            ->orderByDesc('id')
             ->paginate(15)
             ->withQueryString();
 
+        $logs = $attendances;
+
         return view('employee.attendance', compact(
-            'user',
             'employee',
+            'attendances',
             'logs',
             'period',
             'status',
-            'summary'
+            'summary',
+            'totalHours',
+            'presentDays',
+            'lateCount',
+            'absentCount'
         ));
+    }
+
+    public function settings()
+    {
+        $employee = $this->currentEmployee();
+        $user     = auth()->user();
+
+        return view('employee.settings', compact('employee', 'user'));
     }
 
     public function updatePassword(Request $request)
     {
-        $validated = $request->validate([
-            'current_password' => 'required|string',
-            'password'         => 'required|string|min:6|confirmed',
+        $request->validate([
+            'current_password' => ['required', 'current_password'],
+            'password'         => ['required', 'string', 'min:6', 'confirmed'],
         ]);
 
-        $user = Auth::user();
-
-        if (!Hash::check($validated['current_password'], $user->password)) {
-            return back()->with('error', 'Your current password is incorrect.');
-        }
-
-        $user->update([
-            'password' => Hash::make($validated['password']),
+        $request->user()->update([
+            'password' => Hash::make($request->password),
         ]);
 
-        return back()->with('success', 'Password updated successfully.');
+        return back()->with('success', 'Your account password has been updated successfully.');
     }
 
-    private function findNextShift(int $employeeId, Carbon $now): ?array
+    private function currentEmployee(): Employee
     {
-        $schedules = Schedule::where('employee_id', $employeeId)
-            ->get()
-            ->keyBy(fn ($s) => strtolower($s->day_of_week));
+        $employee = Employee::where('user_id', auth()->id())->first();
 
-        if ($schedules->isEmpty()) {
-            return null;
-        }
+        abort_if(!$employee, 403, 'No employee profile is linked to this account.');
 
-        $defaultGrace = $this->getDefaultGrace();
-
-        for ($offset = 0; $offset <= 7; $offset++) {
-            $candidate = $now->copy()->addDays($offset);
-            $dayKey    = strtolower($candidate->format('l'));
-            $shift     = $schedules->get($dayKey);
-
-            if (!$shift || empty($shift->start_time) || empty($shift->end_time)) {
-                continue;
-            }
-
-            $shiftEnd = Carbon::parse($candidate->toDateString() . ' ' . Carbon::parse($shift->end_time)->format('H:i:s'));
-
-            // If checking today and today's shift already ended, keep looking for the next day's shift
-            if ($offset === 0 && $now->gte($shiftEnd)) {
-                continue;
-            }
-
-            $badge = match ($offset) {
-                0       => 'Today',
-                1       => 'Tomorrow',
-                default => 'Upcoming',
-            };
-
-            return [
-                'badge'           => $badge,
-                'day_name'        => $candidate->format('l'),
-                'date_formatted'  => $candidate->format('M d, Y'),
-                'start_formatted' => Carbon::parse($shift->start_time)->format('h:i A'),
-                'end_formatted'   => Carbon::parse($shift->end_time)->format('h:i A'),
-                'grace_minutes'   => (int) ($shift->grace_period_minutes ?? $shift->grace_period ?? $defaultGrace),
-            ];
-        }
-
-        return null;
+        return $employee;
     }
 
-    private function resolveEmployee($user): ?Employee
+    private function calculateTotalHours($logs): float
     {
-        if (!$user) {
-            return null;
-        }
-
-        if (Schema::hasColumn('employees', 'user_id')) {
-            $byUserId = Employee::where('user_id', $user->id)->first();
-            if ($byUserId) {
-                return $byUserId;
+        $minutes = $logs->sum(function ($log) {
+            if (!empty($log->total_hours)) {
+                return (float) $log->total_hours * 60;
             }
-        }
-
-        if (Schema::hasColumn('employees', 'email') && !empty($user->email)) {
-            $byEmail = Employee::where('email', $user->email)->first();
-            if ($byEmail) {
-                return $byEmail;
+            if ($log->time_in && $log->time_out) {
+                return Carbon::parse($log->time_in)->diffInMinutes(Carbon::parse($log->time_out));
             }
-        }
+            return 0;
+        });
 
-        return Employee::where('full_name', $user->name)->first();
-    }
-
-    private function getDefaultGrace(): int
-    {
-        if (class_exists(Setting::class) && Schema::hasTable('settings')) {
-            return (int) Setting::getValue('grace_period_minutes', 15);
-        }
-
-        return 15;
+        return round($minutes / 60, 2);
     }
 }
